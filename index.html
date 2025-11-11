@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>Bolos VR</title>
+    <style>
+        body { margin: 0; overflow: hidden; }
+        canvas { display: block; }
+        #controls {
+            position: absolute;
+            top: 10px;
+            left: 10px;
+            color: white;
+            background: rgba(0, 0, 0, 0.7);
+            padding: 15px;
+            border-radius: 8px;
+            font-family: Arial, sans-serif;
+            z-index: 100;
+        }
+        #forceBar {
+            width: 200px;
+            height: 20px;
+            background: rgba(255,255,255,0.2);
+            border-radius: 10px;
+            margin-top: 10px;
+            overflow: hidden;
+        }
+        #forceFill {
+            height: 100%;
+            background: linear-gradient(to right, red, yellow, green);
+            width: 0%;
+            transition: width 0.1s;
+        }
+        #score {
+            margin-top: 10px;
+            padding: 5px;
+            background: rgba(255,255,255,0.2);
+            border-radius: 5px;
+            font-weight: bold;
+        }
+    </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/cannon.js/0.6.2/cannon.min.js"></script>
+</head>
+<body>
+    <div id="controls">
+        <p><strong>Controles:</strong></p>
+        <p>← → : Mover bola horizontalmente (posición)</p>
+        <p>Espacio: Mantén para cargar fuerza, suelta para lanzar</p>
+        <p>S: Segundo tiro (después del primero)</p>
+        <p>R: Resetear</p>
+        <div id="forceBar"><div id="forceFill"></div></div>
+        <p id="forceText">Fuerza: 0</p>
+        <div id="score">Pines de pie: 10 | Caídos: 0</div>
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.158.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.158.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+        import { VRButton } from 'three/addons/webxr/VRButton.js';
+
+        // Escena
+        const scene = new THREE.Scene();
+
+        // Fondo
+        const textureLoader = new THREE.TextureLoader();
+        const backgroundTexture = textureLoader.load(
+            'springfield.jpg',
+            () => { scene.background = backgroundTexture; },
+            undefined,
+            (error) => console.error('Error cargando imagen de fondo:', error)
+        );
+
+        // Cámara
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+
+        // Renderer
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        document.body.appendChild(renderer.domElement);
+
+        // ✅ Activar VR
+        renderer.xr.enabled = true;
+        renderer.xr.setReferenceSpaceType('local');
+        document.body.appendChild(VRButton.createButton(renderer));
+
+        // Cargar escena GLTF
+        const loader = new GLTFLoader();
+        loader.load(
+            'scene.gltf',
+            (gltf) => {
+                const gltfScene = gltf.scene;
+                gltfScene.scale.set(4, 4, 4);
+                gltfScene.position.set(-34, -1.6, 1);
+                gltfScene.rotation.set(0, 3 * Math.PI / 2, 0);
+                gltfScene.traverse((child) => {
+                    if (child.isMesh) {
+                        child.castShadow = true;
+                        child.receiveShadow = true;
+                    }
+                });
+                scene.add(gltfScene);
+            },
+            undefined,
+            (error) => console.error('Error cargando GLTF:', error)
+        );
+
+        // Luces
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+        scene.add(ambientLight);
+        const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
+        directionalLight.position.set(10, 20, 10);
+        directionalLight.castShadow = true;
+        scene.add(directionalLight);
+
+        // Mundo físico
+        const world = new CANNON.World();
+        world.gravity.set(0, -9.82, 0);
+        world.broadphase = new CANNON.NaiveBroadphase();
+        world.solver.iterations = 20;
+
+        const groundMaterial = new CANNON.Material('ground');
+        const ballMaterial = new CANNON.Material('ball');
+        const pinMaterial = new CANNON.Material('pin');
+
+        world.addContactMaterial(new CANNON.ContactMaterial(groundMaterial, ballMaterial, { friction: 0.3, restitution: 0.3 }));
+        world.addContactMaterial(new CANNON.ContactMaterial(groundMaterial, pinMaterial, { friction: 1.0, restitution: 0.01 }));
+        world.addContactMaterial(new CANNON.ContactMaterial(ballMaterial, pinMaterial, { friction: 0.2, restitution: 0.3 }));
+        world.addContactMaterial(new CANNON.ContactMaterial(pinMaterial, pinMaterial, { friction: 0.4, restitution: 0.2 }));
+
+        // Suelo
+        const groundShape = new CANNON.Plane();
+        const groundBody = new CANNON.Body({ mass: 0, material: groundMaterial });
+        groundBody.addShape(groundShape);
+        groundBody.quaternion.setFromAxisAngle(new CANNON.Vec3(1, 0, 0), -Math.PI / 2);
+        world.add(groundBody);
+
+        // Bordes
+        const wallShape = new CANNON.Box(new CANNON.Vec3(0.1, 0.5, 20));
+        const leftWallBody = new CANNON.Body({ mass: 0, material: groundMaterial });
+        leftWallBody.addShape(wallShape);
+        leftWallBody.position.set(-2.1, 0.5, 0);
+        world.add(leftWallBody);
+        const rightWallBody = new CANNON.Body({ mass: 0, material: groundMaterial });
+        rightWallBody.addShape(wallShape);
+        rightWallBody.position.set(2.1, 0.5, 0);
+        world.add(rightWallBody);
+
+        // Pines
+        const pinRadiusTop = 0.06, pinRadiusBottom = 0.12, pinHeight = 1.3;
+        const pinGeometry = new THREE.CylinderGeometry(pinRadiusTop, pinRadiusBottom, pinHeight, 12);
+        pinGeometry.translate(0, pinHeight / 2, 0);
+        const pinMaterialVisual = new THREE.MeshLambertMaterial({ color: 0xffffff });
+        const pins = [], pinBodies = [];
+        const pinPositions = [
+            {x: 0, z: 32}, {x: -0.35, z: 32.6}, {x: 0.35, z: 32.6},
+            {x: -0.7, z: 33.2}, {x: 0, z: 33.2}, {x: 0.7, z: 33.2},
+            {x: -1.05, z: 33.8}, {x: -0.35, z: 33.8}, {x: 0.35, z: 33.8}, {x: 1.05, z: 33.8}
+        ];
+        const pinStates = new Array(10).fill('standing');
+
+        pinPositions.forEach((pos, index) => {
+            const pin = new THREE.Mesh(pinGeometry, pinMaterialVisual);
+            pin.position.set(pos.x, 0, pos.z);
+            scene.add(pin);
+            pins.push(pin);
+
+            const pinShape = new CANNON.Cylinder(pinRadiusTop, pinRadiusBottom, pinHeight, 12);
+            const pinBody = new CANNON.Body({ mass: 1, material: pinMaterial });
+            const shapeQuat = new CANNON.Quaternion();
+            shapeQuat.setFromAxisAngle(new CANNON.Vec3(1, 0, 0), Math.PI / 2);
+            pinBody.addShape(pinShape, new CANNON.Vec3(0, 0, 0), shapeQuat);
+            pinBody.position.set(pos.x, pinHeight / 2, pos.z);
+            pinBody.angularDamping = 0.95;
+            pinBody.linearDamping = 0.85;
+            world.add(pinBody);
+            pinBodies.push(pinBody);
+        });
+
+        // Bola
+        const ballRadius = 0.45;
+        const ballGeometry = new THREE.SphereGeometry(ballRadius, 32, 32);
+        const ballTexture = textureLoader.load('text.jpg');
+        const ballMaterialVisual = new THREE.MeshLambertMaterial({ map: ballTexture });
+        const ball = new THREE.Mesh(ballGeometry, ballMaterialVisual);
+        scene.add(ball);
+
+        const ballShape = new CANNON.Sphere(ballRadius);
+        const ballBody = new CANNON.Body({ mass: 10, material: ballMaterial });
+        ballBody.addShape(ballShape);
+        ballBody.position.set(0, ballRadius, 0);
+        world.add(ballBody);
+
+        // Cámara inicial
+        camera.position.set(0, 8, -25);
+        camera.lookAt(0, 0, 20);
+        const orbitControls = new OrbitControls(camera, renderer.domElement);
+        orbitControls.enableDamping = true;
+
+        // Variables
+        let isCharging = false, chargeStartTime = 0, maxChargeTime = 3;
+        let ballX = 0, launched = false, frameShots = 0;
+
+        // UI
+        const forceFill = document.getElementById('forceFill');
+        const forceText = document.getElementById('forceText');
+        const scoreText = document.getElementById('score');
+
+        function updateScore() {
+            const standing = pinStates.filter(s => s === 'standing').length;
+            scoreText.textContent = `Pines de pie: ${standing} | Caídos: ${10 - standing}`;
+        }
+
+        function checkPinState() {
+            pinBodies.forEach((body, i) => {
+                if (pinStates[i] === 'standing') {
+                    const euler = new THREE.Euler().setFromQuaternion(new THREE.Quaternion(body.quaternion.x, body.quaternion.y, body.quaternion.z, body.quaternion.w));
+                    const ax = Math.abs(euler.x * 180 / Math.PI), az = Math.abs(euler.z * 180 / Math.PI);
+                    if (ax > 30 || az > 30) {
+                        pinStates[i] = 'fallen';
+                        updateScore();
+                    }
+                }
+            });
+        }
+
+        document.addEventListener('keydown', (e) => {
+            switch (e.key) {
+                case 'ArrowLeft':
+                    if (!launched) { ballX = Math.min(1.5, ballX + 0.1); updateBallPosition(); }
+                    break;
+                case 'ArrowRight':
+                    if (!launched) { ballX = Math.max(-1.5, ballX - 0.1); updateBallPosition(); }
+                    break;
+                case ' ':
+                    e.preventDefault();
+                    if (!launched && !isCharging) { isCharging = true; chargeStartTime = Date.now(); }
+                    break;
+                case 's':
+                case 'S':
+                    if (frameShots === 1 && launched) { resetBall(); launched = false; frameShots++; }
+                    break;
+                case 'r':
+                case 'R':
+                    resetScene();
+                    break;
+            }
+        });
+
+        document.addEventListener('keyup', (e) => {
+            if (e.key === ' ' && isCharging && !launched) {
+                isCharging = false;
+                const chargeTime = (Date.now() - chargeStartTime) / 1000;
+                const force = Math.min(chargeTime / maxChargeTime, 1) * 30;
+                launchBall(force);
+            }
+        });
+
+        function updateBallPosition() {
+            ball.position.x = ballX;
+            ballBody.position.x = ballX;
+        }
+
+        function launchBall(force) {
+            ballBody.velocity.set(0, 0, force);
+            launched = true;
+            frameShots++;
+        }
+
+        function resetBall() {
+            ball.position.set(0, ballRadius, 0);
+            ballBody.position.set(0, ballRadius, 0);
+            ballBody.velocity.set(0, 0, 0);
+            ballBody.angularVelocity.set(0, 0, 0);
+            ballX = 0;
+        }
+
+        function resetScene() {
+            isCharging = false;
+            launched = false;
+            frameShots = 0;
+            forceFill.style.width = '0%';
+            forceText.textContent = 'Fuerza: 0';
+            pinStates.fill('standing');
+            updateScore();
+            resetBall();
+            pinPositions.forEach((pos, i) => {
+                pins[i].position.set(pos.x, 0, pos.z);
+                pinBodies[i].position.set(pos.x, pinHeight / 2, pos.z);
+                pinBodies[i].velocity.set(0, 0, 0);
+                pinBodies[i].angularVelocity.set(0, 0, 0);
+            });
+        }
+
+        const clock = new THREE.Clock();
+
+        // ✅ Animación compatible con VR
+        renderer.setAnimationLoop(() => {
+            const delta = clock.getDelta();
+            world.step(1 / 60, delta, 3);
+
+            ball.position.copy(ballBody.position);
+            ball.quaternion.copy(ballBody.quaternion);
+
+            pinBodies.forEach((body, i) => {
+                pins[i].position.copy(body.position);
+                pins[i].quaternion.copy(body.quaternion);
+            });
+
+            checkPinState();
+            if (isCharging) {
+                const chargeTime = (Date.now() - chargeStartTime) / 1000;
+                const percent = Math.min((chargeTime / maxChargeTime) * 100, 100);
+                forceFill.style.width = percent + '%';
+                forceText.textContent = `Fuerza: ${Math.round(percent)}%`;
+            }
+
+            orbitControls.update();
+            renderer.render(scene, camera);
+        });
+
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        updateScore();
+        updateBallPosition();
+    </script>
+</body>
+</html>
